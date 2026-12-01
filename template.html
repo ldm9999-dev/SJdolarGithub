@@ -311,16 +311,15 @@
 
 <script>
   // URL del Web App de Apps Script (GET) -- devuelve el estado actual de
-  // los overrides manuales (manual_overrides) en vivo, sin caché.
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyi2aKtpl3bVKSS2eQVynH8SPjNbCkGxFBtRzhLzUyDfCz7MPeMwm_hJ_wwcXfZ-UM/exec";
+  // los overrides manuales (manual_overrides) en vivo, sin caché. IMPORTANTE:
+  // esta URL tiene que ser EXACTAMENTE la implementación activa a la que
+  // Telegram le manda los mensajes (la misma que usa resetTelegramWebhook()
+  // en Code.gs). Si alguna vez se crea una implementación nueva en Apps
+  // Script, hay que actualizar esta constante también, si no la página
+  // sigue leyendo datos de una implementación vieja/congelada aunque el
+  // bot de Telegram ya esté actualizado.
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxC7cHn-3POrjFpgGtS93SJuYT3e5qpXhyghGQFAUkBJNfHVJPXd95TOQTpHkDJZNrq/exec";
   const PAGE_URL = "https://sanjuandolar.com";
-
-  // Margen fijo para el dólar blue AUTOMÁTICO (el que viene de DolarAPI):
-  // se toma el punto medio entre compra y venta de la API y se arma
-  // compra = medio - 40, venta = medio + 40. Es exactamente la misma regla
-  // que aplica Code.gs (MARGIN_BLUE_AUTO) -- tienen que coincidir siempre,
-  // si no la página muestra un valor distinto al que hornea Apps Script.
-  const MARGIN_BLUE_AUTO = 40;
 
   // Compra y venta se muestran como números enteros, sin decimales ni coma.
   const fmt = new Intl.NumberFormat("es-AR", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
@@ -377,15 +376,16 @@
 
   function render(data) {
     const m = data.manual || {};
-    // El euro está atado al dólar (ver refreshLive / Code.gs), así que su
-    // insignia manual/auto y su nota siguen al dólar, aunque el número en
-    // sí (data.eur_oficial) ya viene calculado -- nunca sale de m.eur_oficial.
+    // El euro está atado al dólar SÓLO mientras nunca se haya fijado a
+    // mano por Telegram (ver refreshLive / Code.gs): si m.eur_oficial
+    // existe, ES el valor que se muestra tal cual; si no, se calcula a
+    // partir de la compra del dólar, como respaldo de transición.
     const dollarIsManual = !!m.usd_blue;
     // El dólar oficial se sigue guardando en DATA (por si se vuelve a
     // mostrar más adelante) pero no se muestra en la pizarra.
     const cards = [
       { key: "usd_blue", label: "Dólar", flag: "🇺🇸", color: "#2dd4bf", active: m.usd_blue || data.usd_blue, isManual: dollarIsManual, note: dollarIsManual && m.usd_blue.note },
-      { key: "eur_oficial", label: "Euro", flag: "🇪🇺", color: "#a3e635", active: data.eur_oficial, isManual: dollarIsManual, note: dollarIsManual && m.usd_blue.note },
+      { key: "eur_oficial", label: "Euro", flag: "🇪🇺", color: "#a3e635", active: data.eur_oficial, isManual: !!m.eur_oficial, note: m.eur_oficial && m.eur_oficial.note },
     ];
     document.getElementById("grid").innerHTML = cards.map(cardHTML).join("");
 
@@ -394,7 +394,9 @@
 
     // La hora de actualización se muestra una sola vez, arriba al lado del
     // título (antes se repetía en cada tarjeta con el mismo horario). Se usa
-    // la del dólar porque el euro siempre sale calculado a partir de él.
+    // la del dólar porque es lo primero que se fija; si el euro se
+    // actualizó más tarde que el dólar, igual se ve reflejado en los
+    // números de la tarjeta del euro.
     const topbarUpdatedEl = document.getElementById("topbarUpdated");
     if (topbarUpdatedEl) {
       topbarUpdatedEl.textContent = activeBlue
@@ -414,15 +416,14 @@
   }
 
   // Los datos que vienen "horneados" en el HTML (generados por Apps Script
-  // en la última sincronización, como mucho ~5 minutos de antigüedad) se
+  // en la última sincronización, como mucho ~1 minuto de antigüedad) se
   // pintan YA MISMO, apenas carga la página -- así se ve al instante en vez
   // de quedarse en "Actualizando cotización…" esperando los pedidos en vivo
   // (que pueden tardar unos segundos, sobre todo el del Web App de Apps
   // Script). refreshLive() los reemplaza solos, sin parpadeo, en cuanto el
-  // dato en vivo (blue de DolarAPI + el override manual vigente desde el
-  // Web App) termina de llegar -- si esos pedidos fallan (ej. sin conexión),
-  // la página se queda mostrando este dato horneado, así que nunca se ve
-  // en blanco.
+  // dato en vivo (el override manual vigente desde el Web App) termina de
+  // llegar -- si esos pedidos fallan (ej. sin conexión), la página se queda
+  // mostrando este dato horneado, así que nunca se ve en blanco.
   let currentData = __DATA_JSON__;
   render(currentData);
 
@@ -434,8 +435,10 @@
 
   async function refreshLive() {
     // MODO MANUAL: ya NO se consulta DolarAPI. Sólo se lee el valor que se
-    // fijó por Telegram (Apps Script). El euro sale de la COMPRA del dólar:
-    // compra × 1,14 y compra × 1,27.
+    // fijó por Telegram (Apps Script). El euro se muestra TAL CUAL si ya
+    // se fijó a mano (state.manual.eur_oficial); si todavía nunca se fijó,
+    // se calcula a partir de la COMPRA del dólar (compra × 1,14 y × 1,27),
+    // igual que hace Code.gs del lado del servidor.
     let state;
     try {
       state = await fetchJSON(APPS_SCRIPT_URL);
@@ -444,15 +447,18 @@
     }
     const blue = state && state.manual && state.manual.usd_blue;
     if (!blue) return;
+    const manualEur = state.manual && state.manual.eur_oficial;
 
     const next = Object.assign({}, currentData);
     next.manual = state.manual;
     next.usd_blue = { compra: roundNearest10(blue.compra), venta: roundNearest10(blue.venta), updated_at: blue.updated_at };
-    next.eur_oficial = {
-      compra: roundNearest10(blue.compra * 1.14),
-      venta: roundNearest10(blue.compra * 1.27),
-      updated_at: blue.updated_at,
-    };
+    next.eur_oficial = manualEur
+      ? { compra: roundNearest10(manualEur.compra), venta: roundNearest10(manualEur.venta), updated_at: manualEur.updated_at }
+      : {
+          compra: roundNearest10(blue.compra * 1.14),
+          venta: roundNearest10(blue.compra * 1.27),
+          updated_at: blue.updated_at,
+        };
     currentData = next;
     render(currentData);
   }
